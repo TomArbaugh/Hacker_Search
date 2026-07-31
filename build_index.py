@@ -1,13 +1,13 @@
-"""Layer 2 — OFFLINE: turn the JSONL corpus into a Chroma vector index.
+"""Layer 2 — OFFLINE: turn the JSONL corpus into a FAISS vector index.
 
 Run this on your own machine after ingest.py:
 
     python build_index.py
 
 It loads data/hn_items.jsonl, embeds each story with the sentence-transformer
-model named in config, and writes a persisted Chroma collection to data/chroma/.
+model named in config, and writes a FAISS index to data/faiss_index/.
 That directory IS the search index — the live app opens it read-only and never
-rebuilds it. Re-running this script wipes and rebuilds the collection from
+rebuilds it. Re-running this script wipes and rebuilds the index from
 scratch, so it is safe to run whenever the corpus changes.
 
 The first run downloads the embedding model (~90 MB for MiniLM); after that it
@@ -16,15 +16,16 @@ is cached locally by sentence-transformers.
 from __future__ import annotations
 
 import json
+import pickle
+import shutil
 
-import chromadb
+import faiss
+import numpy as np
 from sentence_transformers import SentenceTransformer
 from tqdm import tqdm
 
 import config
 
-# Chroma's add() has an internal max batch size; stay well under it.
-ADD_BATCH_SIZE = 1000
 # Embed in batches so we don't hold every tensor in memory at once.
 EMBED_BATCH_SIZE = 64
 
@@ -60,24 +61,8 @@ def embed_text(rec: dict) -> str:
     return "\n\n".join(p for p in parts if p).strip()
 
 
-def get_collection(client: chromadb.ClientAPI):
-    """Return a fresh, empty collection, deleting any previous build.
-
-    We use cosine distance because sentence-transformer embeddings are compared
-    by angle, not magnitude — pair this with normalized embeddings below.
-    """
-    try:
-        client.delete_collection(config.CHROMA_COLLECTION)
-    except Exception:
-        pass  # nothing to delete on a first run
-    return client.create_collection(
-        name=config.CHROMA_COLLECTION,
-        metadata={"hnsw:space": "cosine"},
-    )
-
-
 def build() -> int:
-    """Embed the corpus and write the Chroma index. Returns records indexed."""
+    """Embed the corpus and write the FAISS index. Returns records indexed."""
     records = load_records()
     print(f"Loaded {len(records)} stories from {config.ITEMS_PATH}")
 
@@ -95,11 +80,17 @@ def build() -> int:
         show_progress_bar=True,
     )
 
-    client = chromadb.PersistentClient(path=str(config.CHROMA_DIR))
-    collection = get_collection(client)
+    # Convert to numpy array with float32 for FAISS
+    embeddings_array = np.array(embeddings, dtype=np.float32)
+    dimension = embeddings_array.shape[1]
+    
+    # Create FAISS index using IndexFlatIP (inner product) for cosine similarity
+    # Since embeddings are normalized, inner product == cosine similarity
+    print(f"Creating FAISS index (dimension={dimension})...")
+    index = faiss.IndexFlatIP(dimension)
+    index.add(embeddings_array)
 
-    # Metadata is what the app shows on the results page; the document string is
-    # kept so we can build a text snippet without re-reading the JSONL.
+    # Prepare metadata - same as ChromaDB version
     ids = [r["id"] for r in records]
     # "text" holds ONLY the story's own body — the source for the user-facing
     # snippet. Comments live in the embedded document (for search) but must never
@@ -117,19 +108,25 @@ def build() -> int:
         for r in records
     ]
 
-    print("Writing to Chroma...")
-    for start in tqdm(range(0, len(ids), ADD_BATCH_SIZE), desc="Indexing", unit="batch"):
-        end = start + ADD_BATCH_SIZE
-        collection.add(
-            ids=ids[start:end],
-            embeddings=[e.tolist() for e in embeddings[start:end]],
-            documents=documents[start:end],
-            metadatas=metadatas[start:end],
-        )
+    # Write to disk
+    print(f"Writing index to {config.INDEX_DIR}...")
+    if config.INDEX_DIR.exists():
+        shutil.rmtree(config.INDEX_DIR)
+    config.INDEX_DIR.mkdir(parents=True, exist_ok=True)
+    
+    # Save FAISS index
+    faiss.write_index(index, str(config.INDEX_DIR / "index.faiss"))
+    
+    # Save IDs and metadata as pickle files
+    with open(config.INDEX_DIR / "ids.pkl", "wb") as f:
+        pickle.dump(ids, f)
+    
+    with open(config.INDEX_DIR / "metadata.pkl", "wb") as f:
+        pickle.dump(metadatas, f)
 
     return len(ids)
 
 
 if __name__ == "__main__":
     count = build()
-    print(f"Indexed {count} stories into {config.CHROMA_DIR}")
+    print(f"Indexed {count} stories into {config.INDEX_DIR}")

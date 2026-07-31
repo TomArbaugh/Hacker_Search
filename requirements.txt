@@ -1,7 +1,7 @@
 # --- runtime (needed on the server) ---
 numpy<2
 sentence-transformers>=2.7
-chromadb==1.5.9  # Match local version used to build index
+faiss-cpu>=1.7.4
 rank-bm25>=0.2
 flask>=3.0
 gunicorn>=21.0

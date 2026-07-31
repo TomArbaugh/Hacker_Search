@@ -5,10 +5,10 @@ This is the heart of the app: `search(query)` runs hybrid retrieval — dense
 applies a light popularity/recency boost, and returns clean result objects. It
 has NO Flask imports on purpose, so it stays independently testable and reusable.
 
-Cost model: the embedding model, the Chroma collection, and the in-memory BM25
+Cost model: the embedding model, the FAISS index, and the in-memory BM25
 index are all built ONCE at import time and kept warm. A request then only embeds
 one short query string and scores it — tiny per-query work, which is what lets the
-app run on a free host. Chroma is opened read-only; this module never writes.
+app run on a free host. FAISS is opened read-only; this module never writes.
 
 Set HYBRID_ENABLED=false (and the boosts to 0) for pure semantic search.
 """
@@ -16,12 +16,14 @@ from __future__ import annotations
 
 import logging
 import math
+import pickle
 import re
 import sys
 import time
 from dataclasses import dataclass
 
-import chromadb
+import faiss
+import numpy as np
 from rank_bm25 import BM25Okapi
 from sentence_transformers import SentenceTransformer
 
@@ -63,39 +65,51 @@ class Hit:
 _model = SentenceTransformer(config.EMBED_MODEL)
 
 
-def _get_collection():
-    """Open the persisted Chroma collection read-only, with a clear error if the
-    index hasn't been built yet (the most common setup mistake)."""
-    client = chromadb.PersistentClient(path=str(config.CHROMA_DIR))
-    try:
-        return client.get_collection(config.CHROMA_COLLECTION)
-    except Exception as exc:
+def _load_index():
+    """Load the FAISS index and metadata from disk."""
+    if not config.INDEX_DIR.exists():
         raise RuntimeError(
-            f"Chroma collection '{config.CHROMA_COLLECTION}' not found at "
-            f"{config.CHROMA_DIR}. Run `python build_index.py` first."
-        ) from exc
+            f"Index directory {config.INDEX_DIR} not found. "
+            f"Run `python build_index.py` first."
+        )
+    
+    index_path = config.INDEX_DIR / "index.faiss"
+    ids_path = config.INDEX_DIR / "ids.pkl"
+    metadata_path = config.INDEX_DIR / "metadata.pkl"
+    
+    if not index_path.exists():
+        raise RuntimeError(
+            f"FAISS index file not found at {index_path}. "
+            f"Run `python build_index.py` first."
+        )
+    
+    # Load FAISS index
+    index = faiss.read_index(str(index_path))
+    
+    # Load IDs and metadata
+    with open(ids_path, "rb") as f:
+        ids = pickle.load(f)
+    
+    with open(metadata_path, "rb") as f:
+        metadatas = pickle.load(f)
+    
+    return index, ids, metadatas
 
 
-_collection = _get_collection()
-
-# Load the whole corpus (ids + metadata) into memory once so we can build the
-# BM25 index and look up records by id during fusion/boosting. Fine at this
-# scale (a few thousand docs); revisit if the corpus grows into the millions.
-_corpus = _collection.get(include=["metadatas"])
-_ids: list[str] = _corpus["ids"]
-_meta_by_id: dict[str, dict] = dict(zip(_ids, _corpus["metadatas"]))
+_index, _ids, _metadatas = _load_index()
+_meta_by_id: dict[str, dict] = dict(zip(_ids, _metadatas))
 
 # BM25 index over each story's OWN words (title + body) — not comments, so
 # keyword matching stays precise. Aligned positionally with _ids.
 _bm25_docs = [
     _tokenize(f"{m.get('title', '')} {m.get('text', '')}")
-    for m in _corpus["metadatas"]
+    for m in _metadatas
 ]
 _bm25 = BM25Okapi(_bm25_docs) if _bm25_docs else None
 
 # Precompute the corpus max of log1p(points) so the popularity boost is in [0,1].
 _max_log_points = max(
-    (math.log1p(m.get("points", 0) or 0) for m in _corpus["metadatas"]),
+    (math.log1p(m.get("points", 0) or 0) for m in _metadatas),
     default=0.0,
 ) or 1.0
 
@@ -116,29 +130,38 @@ def _snippet(text: str) -> str:
 
 
 def _dense(query: str, n: int) -> tuple[list[str], dict[str, float]]:
-    """Vector retrieval: return (ranked ids, {id: cosine distance})."""
+    """Vector retrieval: return (ranked ids, {id: cosine distance}).
+    
+    Note: FAISS IndexFlatIP with normalized embeddings gives cosine similarity.
+    We convert to distance (1 - similarity) for consistency with ChromaDB.
+    """
     logger.info(f"[_DENSE] Starting, embedding query")
     print(f"[_DENSE] Starting, embedding query", flush=True)
     
-    embedding = _model.encode([query], normalize_embeddings=True)[0].tolist()
+    # Encode and normalize the query
+    embedding = _model.encode([query], normalize_embeddings=True)[0]
+    query_vector = np.array([embedding], dtype=np.float32)
     
-    logger.info(f"[_DENSE] Embedding complete, calling _collection.query() with n={n}")
-    print(f"[_DENSE] Embedding complete, calling _collection.query() with n={n}", flush=True)
+    logger.info(f"[_DENSE] Embedding complete, calling FAISS search with n={n}")
+    print(f"[_DENSE] Embedding complete, calling FAISS search with n={n}", flush=True)
     
-    res = _collection.query(
-        query_embeddings=[embedding], n_results=n, include=["distances"]
-    )
+    # Search FAISS index - returns similarities (inner product) and indices
+    similarities, indices = _index.search(query_vector, n)
     
-    logger.info(f"[_DENSE] _collection.query() returned, processing results")
-    print(f"[_DENSE] _collection.query() returned, processing results", flush=True)
+    logger.info(f"[_DENSE] FAISS search returned, processing results")
+    print(f"[_DENSE] FAISS search returned, processing results", flush=True)
     
-    ids = res["ids"][0]
-    dists = res["distances"][0]
+    # Get IDs for the results
+    ids = [_ids[idx] for idx in indices[0] if idx < len(_ids)]
+    
+    # Convert similarities to distances (1 - similarity) to match ChromaDB behavior
+    # Note: similarities are in [-1, 1], we convert to [0, 2] distances
+    distances = [1.0 - sim for sim in similarities[0][:len(ids)]]
     
     logger.info(f"[_DENSE] Complete, returning {len(ids)} results")
     print(f"[_DENSE] Complete, returning {len(ids)} results", flush=True)
     
-    return ids, dict(zip(ids, dists))
+    return ids, dict(zip(ids, distances))
 
 
 def _sparse_ids(query: str, n: int) -> list[str]:

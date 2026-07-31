@@ -21,8 +21,8 @@ DATA_DIR.mkdir(exist_ok=True)
 
 # Raw corpus pulled from Hacker News, one JSON object per line.
 ITEMS_PATH = DATA_DIR / "hn_items.jsonl"
-# Persisted Chroma vector store (the "index").
-CHROMA_DIR = DATA_DIR / "chroma"
+# Persisted FAISS vector index directory.
+INDEX_DIR = DATA_DIR / "faiss_index"
 # SQLite database for user accounts.
 USERS_DB_PATH = DATA_DIR / "users.db"
 
@@ -61,9 +61,6 @@ COMMENT_SCAN_LIMIT = int(os.getenv("COMMENT_SCAN_LIMIT", "30"))
 # Smallest solid sentence-transformer: 384-dim, fast on CPU, low RAM. Swap for
 # "BAAI/bge-small-en-v1.5" later for better quality if the host has headroom.
 EMBED_MODEL = os.getenv("EMBED_MODEL", "BAAI/bge-base-en-v1.5")
-
-# --- Vector store (Layer 2/3) ------------------------------------------------
-CHROMA_COLLECTION = os.getenv("CHROMA_COLLECTION", "hn_stories")
 
 # --- Search (Layer 3) --------------------------------------------------------
 # Default number of results to return from a query.
