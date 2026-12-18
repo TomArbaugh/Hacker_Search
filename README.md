@@ -234,8 +234,9 @@ flask --app app run
 
 ## Deploying (Azure Container Apps, scale to zero)
 
-Live at **https://hacker-search.delightfulsmoke-0bc3b0c5.canadacentral.azurecontainerapps.io**
-(deployed 2026-12-18; it moved here from Hugging Face Spaces).
+Live at **https://ai-hybridsearch.com** (also `www.ai-hybridsearch.com`, and the
+default address https://hacker-search.delightfulsmoke-0bc3b0c5.canadacentral.azurecontainerapps.io).
+Deployed 2026-12-18; it moved here from Hugging Face Spaces.
 
 Runs on the **Azure for Students** subscription as a Container App that scales
 to zero when nobody is searching, so it normally costs **$0**: the monthly free
@@ -253,6 +254,8 @@ Idle replicas are removed ~5 minutes after the last request.
 | Image | `mcfgisacr.azurecr.io/hacker-search:<tag>` in the MCF_GIS registry (Basic, already paid for). The app pulls with the ACR token `hacker-search-pull` (scope map `hacker-search-pull`: read-only, this repository only), stored as an app secret | $0 extra |
 | Index | Azure Files share `index` on storage account `hackersearch18342` (Standard LRS), mounted at `/mnt/index` in the app and the job (`INDEX_DIR`). The image still bakes `data/faiss_index` as a fallback | ~$0.01–0.02/month |
 | Nightly update | Container Apps Job `hacker-search-update`, 1 vCPU / 2 GiB, cron `0 4,5 * * *` (UTC) running `python update_index.py --scheduled`; ~3 minutes a run | ~5% of the free grant |
+| Domain | `ai-hybridsearch.com` (registered at Namecheap, DNS on Namecheap's servers): A `@` → `20.220.156.51` (the environment's IP), CNAME `www` → the app's default address, TXT `asuid` and `asuid.www` = the environment's verification ID. Free Azure-managed certificates on both names, renewed automatically; plain http redirects to https | domain only |
+| Budget alert | `hacker-search-monthly` on `hacker-search-rg`: $5/month, emails the account owner at $1 actual, $5 actual and $5 forecast | $0 |
 | Logs | none (no Log Analytics workspace, which would bill per GB); `az containerapp logs show -g hacker-search-rg -n hacker-search --type console` streams live output | $0 |
 
 Gotchas found while deploying:
