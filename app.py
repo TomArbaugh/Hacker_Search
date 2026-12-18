@@ -29,6 +29,8 @@ logger.info("=== APP.PY STARTING ===")
 
 from flask import Flask, render_template, request
 
+from input_guard import REJECT_MESSAGE, looks_like_code
+
 print("=== FLASK IMPORTED OK ===", flush=True)
 logger.info("=== FLASK IMPORTED OK ===")
 
@@ -72,6 +74,10 @@ def index():
     query = request.args.get("q", "").strip()
     logger.info(f"Query extracted: '{query}'")
     
+    if looks_like_code(query):
+        logger.warning(f"Rejected a code-like query: {query[:200]!r}")
+        return render_template("search.html", query="", results=[], error=REJECT_MESSAGE), 400
+
     if search is None:
         logger.error("search_core not loaded - returning empty results")
         return "<h1>Error</h1><p>Search module failed to load. Check container logs.</p>", 500
@@ -91,21 +97,9 @@ def index():
 
 @app.route("/healthz")
 def healthz():
-    """Lightweight liveness endpoint for the uptime pinger that keeps the free
-    Space warm. Does no model work, so pinging it is cheap."""
+    """Lightweight liveness endpoint. Does no model work. (Don't point an uptime
+    pinger at it on Container Apps: that stops the app scaling to zero.)"""
     return "ok", 200
-
-
-@app.route("/test")
-def test_route():
-    """Debug route to test if query parameters work at all."""
-    print("=== TEST ROUTE HIT ===", flush=True)
-    logger.info("=== TEST ROUTE HIT ===")
-    q = request.args.get("q", "no-q-param")
-    msg = f"Test route works! q={q}, all args={dict(request.args)}"
-    logger.info(msg)
-    print(msg, flush=True)
-    return f"<h1>Test Route</h1><p>{msg}</p>", 200
 
 
 if __name__ == "__main__":

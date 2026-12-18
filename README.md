@@ -178,23 +178,33 @@ each covers the other's blind spot.
 Our approach (all runs inside `search_core.py`, at query time):
 
 ### 1. Two retrievers
-- **Dense** — the existing vector search over Chroma (meaning).
+- **Dense** — FAISS vector search (meaning). Queries get BGE's retrieval
+  instruction prefix (`QUERY_PREFIX`); stories are embedded without it.
 - **Sparse** — **BM25** keyword search (`rank_bm25`, pure Python, in-memory) over
   each story's own words (`title + text`, *not* comments — keeps keyword matching
-  precise). Built once at startup from the index.
+  precise), with common filler words (`why`, `do`, `at`, ...) removed. Built once
+  at startup from the index.
 
-### 2. Fuse with Reciprocal Rank Fusion (RRF)
-Dense distances and BM25 scores live on totally different scales, so we combine by
-**rank position**, not raw score. Each document's fused score is
-`Σ 1 / (RRF_K + rank)` across the lists it appears in. RRF needs no score
-normalization and no tuning — it's the robust default.
+### 2. Blend normalized scores
+Candidates are the top `HYBRID_CANDIDATES` from each retriever. Every candidate
+gets a real meaning score (keyword-only finds are scored against their stored
+vectors), both scores are min-max scaled to 0–1 over the candidates, and:
+```
+blended = HYBRID_DENSE_WEIGHT × meaning + (1 − HYBRID_DENSE_WEIGHT) × keywords
+```
+This replaced Reciprocal Rank Fusion (2026-12-18). RRF adds up rank positions,
+so a story that is #10 by meaning and #5 by keywords beat the #1 meaning match
+when that one shared no words with the query: "burnout at big tech companies"
+ranked "Big Tech is stoking unrest in the UK" above "Ask HN: Anyone Else Burnt
+Out?". With the blend at 0.9, meaning wins, while exact names and versions
+("rust 1.97", "zig") still come first because keyword-only candidates are pulled
+in and lifted.
 
 ### 3. Light signal boost (HN-specific)
 A small multiplicative nudge using data we already store, so a highly-upvoted or
-fresh exact match edges out an obscure one. It only breaks ties — it can't
-override relevance:
+fresh match edges out an obscure one. It only breaks near-ties:
 ```
-final = rrf_score × (1 + POINTS_BOOST·popularity + RECENCY_BOOST·recency)
+final = blended × (1 + POINTS_BOOST·popularity + RECENCY_BOOST·recency)
 ```
 - `popularity` = `log1p(points)` normalized to the corpus max
 - `recency` = half-life decay on story age (`RECENCY_HALFLIFE_DAYS`)
@@ -208,7 +218,8 @@ second model (+~80 MB, +latency on CPU). **Not built yet** — add
 ### Config knobs (added to config.py)
 - `HYBRID_ENABLED` (default true) — master switch; off = pure semantic
 - `HYBRID_CANDIDATES` (default 50) — candidates pulled from each retriever
-- `RRF_K` (default 60) — RRF constant (standard value)
+- `HYBRID_DENSE_WEIGHT` (default 0.9) — meaning's share of the blend; the rest is keywords
+- `QUERY_PREFIX` (default BGE's instruction) — set to `""` to turn it off
 - `POINTS_BOOST` (default 0.15) — popularity weight (0 disables)
 - `RECENCY_BOOST` (default 0.05) — recency weight (0 disables)
 - `RECENCY_HALFLIFE_DAYS` (default 365) — how fast recency decays
@@ -217,6 +228,21 @@ second model (+~80 MB, +latency on CPU). **Not built yet** — add
 A/B on queries with **exact tech names** (where pure semantic should visibly lose)
 plus meaning-based queries. Set `HYBRID_ENABLED=false`, `POINTS_BOOST=0`,
 `RECENCY_BOOST=0` to reproduce pure semantic for comparison.
+
+## Rejecting code in queries
+
+`input_guard.py` turns away search text that looks like an injection attempt
+(HTML/script tags, `javascript:` URLs, template syntax like `{{ }}`, a quote
+breaking out into SQL, shell commands after `;`/`|`/`&&`, `../`, `eval(`-style
+calls, control characters). The page answers **"no code please"** with HTTP 400
+and runs no search. The patterns are narrow so normal searches such as
+`C++ templates`, `node.js vs deno`, `SELECT performance in Postgres` or
+`rust && go` still work.
+
+This is an extra layer, not the main defence: Jinja escapes everything it
+renders, and the app has no SQL database or shell for a query to reach. (The old
+`/test` debug route echoed `q` into raw HTML without escaping, a reflected-XSS
+hole; it was removed on 2026-12-18.)
 
 ## Running (offline steps, once)
 

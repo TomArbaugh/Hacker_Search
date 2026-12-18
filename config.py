@@ -76,23 +76,32 @@ COMMENT_MAX_CHARS = int(os.getenv("COMMENT_MAX_CHARS", "300"))
 COMMENT_SCAN_LIMIT = int(os.getenv("COMMENT_SCAN_LIMIT", "30"))
 
 # --- Embeddings (Layer 2/3) --------------------------------------------------
-# Smallest solid sentence-transformer: 384-dim, fast on CPU, low RAM. Swap for
-# "BAAI/bge-small-en-v1.5" later for better quality if the host has headroom.
+# BGE base: 768-dim, runs on CPU in ~535 MiB. Changing it means rebuilding the
+# index (build_index.py), since stored vectors must come from the same model.
 EMBED_MODEL = os.getenv("EMBED_MODEL", "BAAI/bge-base-en-v1.5")
+# Instruction BGE v1.5 was trained to see in front of short search QUERIES (not
+# stories). Set QUERY_PREFIX="" to turn it off, e.g. for a model without one.
+QUERY_PREFIX = os.getenv(
+    "QUERY_PREFIX", "Represent this sentence for searching relevant passages: "
+)
 
 # --- Search (Layer 3) --------------------------------------------------------
 # Default number of results to return from a query.
 TOP_K = int(os.getenv("TOP_K", "20"))
 
 # --- Hybrid search (Layer 3) -------------------------------------------------
-# Combine dense (vector) + sparse (BM25 keyword) retrieval, fused with RRF, plus
-# a light popularity/recency boost. See README "Hybrid search". Master switch:
+# Combine dense (vector) + sparse (BM25 keyword) retrieval with a weighted blend
+# of normalized scores, plus a light popularity/recency boost. See README "Hybrid search". Master switch:
 # off = pure semantic (the original behavior).
 HYBRID_ENABLED = os.getenv("HYBRID_ENABLED", "true").lower() in ("1", "true", "yes")
 # How many candidates to pull from each retriever before fusing.
 HYBRID_CANDIDATES = int(os.getenv("HYBRID_CANDIDATES", "50"))
-# Reciprocal Rank Fusion constant (60 is the standard value).
-RRF_K = int(os.getenv("RRF_K", "60"))
+# Share of the blended score from meaning (dense); the rest is keywords (BM25).
+# Tested 2026-12-18 at 0.7-0.9: below ~0.85 a story sharing one word with the
+# query ("big tech") still beat the best meaning match ("Anyone else burnt
+# out?"); at 0.9 meaning wins, and exact names ("rust 1.97", "zig") stay #1
+# because keyword-only candidates are still pulled in and lifted.
+HYBRID_DENSE_WEIGHT = float(os.getenv("HYBRID_DENSE_WEIGHT", "0.9"))
 # Tie-breaking boosts (0 disables). These can nudge ranking, not override it.
 POINTS_BOOST = float(os.getenv("POINTS_BOOST", "0.15"))
 RECENCY_BOOST = float(os.getenv("RECENCY_BOOST", "0.05"))

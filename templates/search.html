@@ -10,6 +10,10 @@
   <button type="submit">Search</button>
 </form>
 
+{% if error %}
+  <p class="notice error">{{ error }}</p>
+{% endif %}
+
 {% if query %}
   <p class="count">{{ results|length }} result(s) for &ldquo;{{ query }}&rdquo;</p>
 

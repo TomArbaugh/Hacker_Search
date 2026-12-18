@@ -1,9 +1,10 @@
 """Layer 3 — LIVE: the reusable search function the app calls per request.
 
 This is the heart of the app: `search(query)` runs hybrid retrieval — dense
-(vector) + sparse (BM25 keyword) — fuses the two with Reciprocal Rank Fusion,
-applies a light popularity/recency boost, and returns clean result objects. It
-has NO Flask imports on purpose, so it stays independently testable and reusable.
+(vector, meaning) + sparse (BM25, keywords) — fuses them with a weighted blend of
+their normalized scores, applies a light popularity/recency boost, and returns
+clean result objects. It has NO Flask imports on purpose, so it stays
+independently testable and reusable.
 
 Cost model: the embedding model, the FAISS index, and the in-memory BM25
 index are all built ONCE at import time and kept warm. A request then only embeds
@@ -21,7 +22,6 @@ import sys
 import time
 from dataclasses import dataclass
 
-import faiss
 import numpy as np
 from rank_bm25 import BM25Okapi
 from sentence_transformers import SentenceTransformer
@@ -43,9 +43,25 @@ SNIPPET_MAX = 200
 # Simple word tokenizer for BM25: lowercase alphanumeric runs.
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
+# Filler words dropped before keyword matching. Without this, "why do
+# programmers hate meetings" keyword-matched "Why do we love music?" on
+# "why" + "do". Kept short on purpose: no tech words, so "go", "c" and "r" stay.
+STOPWORDS = frozenset("""
+a about after all also am an and any are as at be been but by can could did do
+does for from had has have how i if in into is it its just me more most my no
+not of on or our out over should so some such than that the their them then
+there these they this those to too very was we were what when where which who
+whom why will with would you your
+""".split())
+
 
 def _tokenize(text: str) -> list[str]:
     return _TOKEN_RE.findall((text or "").lower())
+
+
+def _terms(text: str) -> list[str]:
+    """Tokens used for keyword matching: _tokenize() minus STOPWORDS."""
+    return [t for t in _tokenize(text) if t not in STOPWORDS]
 
 
 @dataclass
@@ -79,13 +95,11 @@ def _load_index():
 
 _index, _ids, _metadatas = _load_index()
 _meta_by_id: dict[str, dict] = dict(zip(_ids, _metadatas))
+_pos_by_id: dict[str, int] = {story_id: i for i, story_id in enumerate(_ids)}
 
 # BM25 index over each story's OWN words (title + body) — not comments, so
 # keyword matching stays precise. Aligned positionally with _ids.
-_bm25_docs = [
-    _tokenize(f"{m.get('title', '')} {m.get('text', '')}")
-    for m in _metadatas
-]
+_bm25_docs = [_terms(f"{m.get('title', '')} {m.get('text', '')}") for m in _metadatas]
 _bm25 = BM25Okapi(_bm25_docs) if _bm25_docs else None
 
 # Precompute the corpus max of log1p(points) so the popularity boost is in [0,1].
@@ -110,87 +124,39 @@ def _snippet(text: str) -> str:
     return body[:SNIPPET_MAX].rsplit(" ", 1)[0] + "…"
 
 
-def _dense(query: str, n: int) -> tuple[list[str], dict[str, float]]:
-    """Vector retrieval: return (ranked ids, {id: cosine distance}).
-    
-    Note: FAISS IndexFlatIP with normalized embeddings gives cosine similarity.
-    We convert to distance (1 - similarity) for consistency with ChromaDB.
+def _embed_query(query: str) -> np.ndarray:
+    """Embed the query (with the model's retrieval prefix) as a (1, dim) array.
+
+    Stories are embedded WITHOUT the prefix (build_index.py); only queries get it.
     """
-    logger.info(f"[_DENSE] Starting, embedding query")
-    print(f"[_DENSE] Starting, embedding query", flush=True)
-    
-    # Encode and normalize the query
-    embedding = _model.encode([query], normalize_embeddings=True)[0]
-    query_vector = np.array([embedding], dtype=np.float32)
-    
-    logger.info(f"[_DENSE] Embedding complete, calling FAISS search with n={n}")
-    print(f"[_DENSE] Embedding complete, calling FAISS search with n={n}", flush=True)
-    
-    # Search FAISS index - returns similarities (inner product) and indices
-    similarities, indices = _index.search(query_vector, n)
-    
-    logger.info(f"[_DENSE] FAISS search returned, processing results")
-    print(f"[_DENSE] FAISS search returned, processing results", flush=True)
-    
-    # Get IDs for the results
-    ids = [_ids[idx] for idx in indices[0] if idx < len(_ids)]
-    
-    # Convert similarities to distances (1 - similarity) to match ChromaDB behavior
-    # Note: similarities are in [-1, 1], we convert to [0, 2] distances
-    distances = [1.0 - sim for sim in similarities[0][:len(ids)]]
-    
-    logger.info(f"[_DENSE] Complete, returning {len(ids)} results")
-    print(f"[_DENSE] Complete, returning {len(ids)} results", flush=True)
-    
-    return ids, dict(zip(ids, distances))
+    vec = _model.encode([config.QUERY_PREFIX + query], normalize_embeddings=True)
+    return np.asarray(vec, dtype=np.float32)
 
 
-def _sparse_ids(query: str, n: int) -> list[str]:
-    """Keyword retrieval: return up to n story ids ranked by BM25.
-
-    Documents with zero term overlap are dropped so they don't add rank noise to
-    the fusion.
-    """
-    logger.info(f"[_SPARSE] Starting BM25 search")
-    print(f"[_SPARSE] Starting BM25 search", flush=True)
-    
-    if _bm25 is None:
-        logger.info(f"[_SPARSE] BM25 is None, returning empty list")
-        return []
-    
-    logger.info(f"[_SPARSE] Tokenizing query")
-    print(f"[_SPARSE] Tokenizing query", flush=True)
-    tokens = _tokenize(query)
-    logger.info(f"[_SPARSE] Query tokens: {tokens}")
-    
-    logger.info(f"[_SPARSE] Calling _bm25.get_scores()")
-    print(f"[_SPARSE] Calling _bm25.get_scores()", flush=True)
-    scores = _bm25.get_scores(tokens)
-    logger.info(f"[_SPARSE] Got scores array of length {len(scores)}")
-    print(f"[_SPARSE] Got scores array of length {len(scores)}", flush=True)
-    
-    logger.info(f"[_SPARSE] Sorting scores")
-    print(f"[_SPARSE] Sorting scores", flush=True)
-    # Indices of the top-n scores, best first, keeping only positive overlap.
-    ranked = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
-    
-    logger.info(f"[_SPARSE] Building result list")
-    print(f"[_SPARSE] Building result list", flush=True)
-    result = [_ids[i] for i in ranked[:n] if scores[i] > 0]
-    
-    logger.info(f"[_SPARSE] Complete, returning {len(result)} results")
-    print(f"[_SPARSE] Complete, returning {len(result)} results", flush=True)
-    
-    return result
+def _dense_scores(qvec: np.ndarray, n: int) -> dict[str, float]:
+    """Top-n stories by cosine similarity (inner product of normalized vectors)."""
+    sims, idxs = _index.search(qvec, n)
+    return {_ids[i]: float(s) for s, i in zip(sims[0], idxs[0]) if 0 <= i < len(_ids)}
 
 
-def _rrf(ranked_lists: list[list[str]], k: int) -> dict[str, float]:
-    """Reciprocal Rank Fusion: combine ranked id lists by position, not score."""
-    fused: dict[str, float] = {}
-    for ids in ranked_lists:
-        for rank, doc_id in enumerate(ids):
-            fused[doc_id] = fused.get(doc_id, 0.0) + 1.0 / (k + rank)
-    return fused
+def _sparse_scores(query: str, n: int) -> dict[str, float]:
+    """Top-n stories by BM25 score; stories sharing no query term are dropped."""
+    terms = _terms(query)
+    if _bm25 is None or not terms:
+        return {}
+    scores = _bm25.get_scores(terms)
+    top = np.argsort(scores)[::-1][:n]
+    return {_ids[i]: float(scores[i]) for i in top if scores[i] > 0}
+
+
+def _normalize(values: dict[str, float]) -> dict[str, float]:
+    """Min-max scale to [0, 1] so dense and BM25 scores can be blended."""
+    if not values:
+        return {}
+    lo, hi = min(values.values()), max(values.values())
+    if hi <= lo:
+        return {k: 1.0 for k in values}
+    return {k: (v - lo) / (hi - lo) for k, v in values.items()}
 
 
 def _boost(meta: dict, now: float) -> float:
@@ -210,88 +176,71 @@ def _boost(meta: dict, now: float) -> float:
 def search(query: str, k: int = config.TOP_K) -> list[Hit]:
     """Return up to `k` stories most relevant to `query`.
 
-    Hybrid: dense + BM25, fused with RRF, then a small popularity/recency boost.
-    With HYBRID_ENABLED=false it degrades to dense-only. Returns [] for a blank
-    query so callers can pass user input straight through.
+    1. Candidates: the top HYBRID_CANDIDATES by meaning (FAISS) plus the top
+       HYBRID_CANDIDATES by keywords (BM25).
+    2. Every candidate gets a real meaning score, keyword-only ones included
+       (their vectors are read back from the index), so meaning is never missing.
+    3. Both scores are min-max scaled over the candidates and blended:
+       HYBRID_DENSE_WEIGHT x meaning + (1 - HYBRID_DENSE_WEIGHT) x keywords.
+       Unlike rank fusion (RRF), a strong meaning-only match can beat a weak
+       story that merely shares a word with the query.
+    4. A small popularity/recency boost breaks near-ties.
+
+    With HYBRID_ENABLED=false it is meaning-only. Returns [] for a blank query.
     """
-    logger.info(f"[SEARCH] Starting search for query: '{query}'")
-    print(f"[SEARCH] Starting search for query: '{query}'", flush=True)
-    
     query = (query or "").strip()
     if not query:
-        logger.info("[SEARCH] Empty query, returning []")
+        return []
+    started = time.time()
+
+    qvec = _embed_query(query)
+    dense = _dense_scores(qvec, config.HYBRID_CANDIDATES)
+    sparse = _sparse_scores(query, config.HYBRID_CANDIDATES) if config.HYBRID_ENABLED else {}
+
+    keyword_only = [c for c in sparse if c not in dense]
+    if keyword_only:
+        vecs = np.stack([_index.reconstruct(_pos_by_id[c]) for c in keyword_only])
+        for c, sim in zip(keyword_only, vecs @ qvec[0]):
+            dense[c] = float(sim)
+    if not dense:
         return []
 
-    logger.info(f"[SEARCH] Calling _dense() with n={config.HYBRID_CANDIDATES}")
-    print(f"[SEARCH] Calling _dense() with n={config.HYBRID_CANDIDATES}", flush=True)
-    dense, dense_dist = _dense(query, config.HYBRID_CANDIDATES)
-    logger.info(f"[SEARCH] _dense() returned {len(dense)} results")
-    print(f"[SEARCH] _dense() returned {len(dense)} results", flush=True)
-    
-    if config.HYBRID_ENABLED:
-        logger.info(f"[SEARCH] Calling _sparse_ids() with n={config.HYBRID_CANDIDATES}")
-        print(f"[SEARCH] Calling _sparse_ids() with n={config.HYBRID_CANDIDATES}", flush=True)
-        sparse = _sparse_ids(query, config.HYBRID_CANDIDATES)
-        logger.info(f"[SEARCH] _sparse_ids() returned {len(sparse)} results")
-        print(f"[SEARCH] _sparse_ids() returned {len(sparse)} results", flush=True)
-    else:
-        sparse = []
-        logger.info("[SEARCH] Hybrid disabled, skipping sparse search")
-
-    logger.info(f"[SEARCH] Calling _rrf() with dense={len(dense)}, sparse={len(sparse)}")
-    print(f"[SEARCH] Calling _rrf() with dense={len(dense)}, sparse={len(sparse)}", flush=True)
-    fused = _rrf([dense, sparse], config.RRF_K)
-    logger.info(f"[SEARCH] _rrf() returned {len(fused)} fused results")
-    print(f"[SEARCH] _rrf() returned {len(fused)} fused results", flush=True)
-    
-    if not fused:
-        logger.info("[SEARCH] No fused results, returning []")
-        return []
-
-    logger.info("[SEARCH] Starting scoring loop")
-    print("[SEARCH] Starting scoring loop", flush=True)
+    dense_n = _normalize(dense)
+    top_bm25 = max(sparse.values(), default=0.0)
+    weight = config.HYBRID_DENSE_WEIGHT if sparse else 1.0
     now = time.time()
     scored = []
-    for doc_id, rrf_score in fused.items():
+    for doc_id in dense:
         meta = _meta_by_id.get(doc_id, {})
-        final = rrf_score * _boost(meta, now)
-        scored.append((final, doc_id, meta))
-
-    logger.info(f"[SEARCH] Scored {len(scored)} results, now sorting")
-    print(f"[SEARCH] Scored {len(scored)} results, now sorting", flush=True)
+        keyword = sparse.get(doc_id, 0.0) / top_bm25 if top_bm25 > 0 else 0.0
+        blended = weight * dense_n[doc_id] + (1.0 - weight) * keyword
+        scored.append((blended * _boost(meta, now), doc_id, meta))
     scored.sort(key=lambda t: t[0], reverse=True)
 
-    logger.info(f"[SEARCH] Building Hit objects for top {k} results")
-    print(f"[SEARCH] Building Hit objects for top {k} results", flush=True)
-    hits: list[Hit] = []
-    for i, (_, doc_id, meta) in enumerate(scored[:k], start=1):
-        hits.append(
-            Hit(
-                number=i,
-                title=meta.get("title", ""),
-                url=meta.get("url", ""),
-                author=meta.get("author", ""),
-                points=meta.get("points", 0),
-                num_comments=meta.get("num_comments", 0),
-                snippet=_snippet(meta.get("text", "")),
-                # Real cosine distance when the dense retriever found it; None for
-                # keyword-only hits (matched by BM25 but outside the dense top-N).
-                distance=dense_dist.get(doc_id),
-            )
+    hits = [
+        Hit(
+            number=i,
+            title=meta.get("title", ""),
+            url=meta.get("url", ""),
+            author=meta.get("author", ""),
+            points=meta.get("points", 0),
+            num_comments=meta.get("num_comments", 0),
+            snippet=_snippet(meta.get("text", "")),
+            distance=1.0 - dense[doc_id],
         )
-    
-    logger.info(f"[SEARCH] Completed! Returning {len(hits)} hits")
-    print(f"[SEARCH] Completed! Returning {len(hits)} hits", flush=True)
+        for i, (_, doc_id, meta) in enumerate(scored[:k], start=1)
+    ]
+    logger.info(
+        f"search q={query[:80]!r}: {len(dense)} candidates "
+        f"({len(keyword_only)} keyword-only), {len(hits)} hits in {time.time() - started:.2f}s"
+    )
     return hits
 
 
 if __name__ == "__main__":
-    import sys
-
     q = " ".join(sys.argv[1:]) or "privacy risks in consumer gadgets"
     print(f'Query: "{q}"  (hybrid={config.HYBRID_ENABLED})\n')
     for hit in search(q, k=5):
-        tag = "kw-only" if hit.distance is None else f"d={hit.distance:.3f}"
-        print(f"[{hit.number}] ({tag})  {hit.title}")
+        print(f"[{hit.number}] (d={hit.distance:.3f})  {hit.title}")
         if hit.snippet:
             print(f"      {hit.snippet}")
