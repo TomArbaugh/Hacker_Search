@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import logging
 import math
-import pickle
 import re
 import sys
 import time
@@ -28,6 +27,7 @@ from rank_bm25 import BM25Okapi
 from sentence_transformers import SentenceTransformer
 
 import config
+import index_store
 
 logger = logging.getLogger(__name__)
 # Ensure output goes to stdout
@@ -66,33 +66,14 @@ _model = SentenceTransformer(config.EMBED_MODEL)
 
 
 def _load_index():
-    """Load the FAISS index and metadata from disk."""
+    """Load the live FAISS index and metadata (see index_store for the layout)."""
     if not config.INDEX_DIR.exists():
         raise RuntimeError(
             f"Index directory {config.INDEX_DIR} not found. "
             f"Run `python build_index.py` first."
         )
-    
-    index_path = config.INDEX_DIR / "index.faiss"
-    ids_path = config.INDEX_DIR / "ids.pkl"
-    metadata_path = config.INDEX_DIR / "metadata.pkl"
-    
-    if not index_path.exists():
-        raise RuntimeError(
-            f"FAISS index file not found at {index_path}. "
-            f"Run `python build_index.py` first."
-        )
-    
-    # Load FAISS index
-    index = faiss.read_index(str(index_path))
-    
-    # Load IDs and metadata
-    with open(ids_path, "rb") as f:
-        ids = pickle.load(f)
-    
-    with open(metadata_path, "rb") as f:
-        metadatas = pickle.load(f)
-    
+    index, ids, metadatas, folder = index_store.load()
+    logger.info(f"Loaded {len(ids)} stories from {folder}")
     return index, ids, metadatas
 
 

@@ -9,4 +9,8 @@ secret.key
 data/_test_users.db
 data/users.db
 *.db
-# keep data/chroma and data/hn_items.jsonl — the index must ship in the image
+# Only data/faiss_index ships: the old Chroma index and the raw corpus are
+# offline-only and would just make the image bigger.
+data/chroma/
+data/hn_items.jsonl
+DEBUGGING_REPORT.md

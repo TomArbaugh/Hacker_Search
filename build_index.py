@@ -61,6 +61,23 @@ def embed_text(rec: dict) -> str:
     return "\n\n".join(p for p in parts if p).strip()
 
 
+def record_metadata(rec: dict) -> dict:
+    """The per-story fields stored next to the index for display and ranking.
+
+    "text" holds ONLY the story's own body (the snippet source); comments are
+    embedded for search but never stored here, so they are never displayed.
+    """
+    return {
+        "title": rec.get("title", ""),
+        "url": rec.get("url", ""),
+        "author": rec.get("author", ""),
+        "points": rec.get("points", 0),
+        "num_comments": rec.get("num_comments", 0),
+        "text": rec.get("text", ""),
+        "created_at_i": rec.get("created_at_i", 0),  # for the recency boost
+    }
+
+
 def build() -> int:
     """Embed the corpus and write the FAISS index. Returns records indexed."""
     records = load_records()
@@ -92,21 +109,7 @@ def build() -> int:
 
     # Prepare metadata - same as ChromaDB version
     ids = [r["id"] for r in records]
-    # "text" holds ONLY the story's own body — the source for the user-facing
-    # snippet. Comments live in the embedded document (for search) but must never
-    # be displayed, so they are deliberately not stored here.
-    metadatas = [
-        {
-            "title": r.get("title", ""),
-            "url": r.get("url", ""),
-            "author": r.get("author", ""),
-            "points": r.get("points", 0),
-            "num_comments": r.get("num_comments", 0),
-            "text": r.get("text", ""),
-            "created_at_i": r.get("created_at_i", 0),  # for the recency boost
-        }
-        for r in records
-    ]
+    metadatas = [record_metadata(r) for r in records]
 
     # Write to disk
     print(f"Writing index to {config.INDEX_DIR}...")

@@ -72,10 +72,12 @@ Hacker_Search/
 ├── ingest.py             # OFFLINE: Algolia HN API → data/hn_items.jsonl
 ├── build_index.py        # OFFLINE: JSONL → embeddings → data/chroma/
 │
-├── search_core.py        # LIVE: embed query → query Chroma → return hits
+├── update_index.py       # NIGHTLY: last 24h of stories → add to the live index, prune
+├── index_store.py        # versioned read/write of the index (shared by app + job)
+├── search_core.py        # LIVE: embed query → query FAISS → return hits
 ├── app.py                # LIVE: public Flask search route + /healthz
 │
-├── Dockerfile            # HF Spaces image (bakes in model + index)
+├── Dockerfile            # Container Apps image (bakes in model + index)
 ├── templates/            # Jinja templates (base, search)
 │
 └── data/                 # generated artifacts (big ones gitignored)
@@ -221,7 +223,7 @@ plus meaning-based queries. Set `HYBRID_ENABLED=false`, `POINTS_BOOST=0`,
 ```bash
 pip install -r requirements.txt
 python ingest.py          # pull HN stories → data/hn_items.jsonl
-python build_index.py     # embed + index → data/chroma/
+python build_index.py     # embed + index → data/faiss_index/
 ```
 
 ## Running the app
@@ -229,3 +231,93 @@ python build_index.py     # embed + index → data/chroma/
 ```bash
 flask --app app run
 ```
+
+## Deploying (Azure Container Apps, scale to zero)
+
+Live at **https://hacker-search.delightfulsmoke-0bc3b0c5.canadacentral.azurecontainerapps.io**
+(deployed 2026-12-18; it moved here from Hugging Face Spaces).
+
+Runs on the **Azure for Students** subscription as a Container App that scales
+to zero when nobody is searching, so it normally costs **$0**: the monthly free
+grant (180,000 vCPU-seconds + 360,000 GiB-seconds per subscription) covers ~100
+active hours at 0.5 vCPU / 1 GiB, and an app at zero replicas is not billed.
+Past the grant it is about $0.05 per active hour. The trade-off is a cold
+start: the first search after ~5 idle minutes waits while a replica starts and
+loads the model (18–35 s measured); searches after that take ~0.3–0.6 s.
+Idle replicas are removed ~5 minutes after the last request.
+
+| Piece | Resource | Cost |
+|---|---|---|
+| App | Container App `hacker-search` in env `hacker-search-env` (resource group `hacker-search-rg`, Canada Central), 0.5 vCPU / 1 GiB (the app uses ~680 MiB), 0–1 replicas | free grant |
+| Environment | **Consumption-only** mode, no workload profiles, so no fixed fee | $0 |
+| Image | `mcfgisacr.azurecr.io/hacker-search:<tag>` in the MCF_GIS registry (Basic, already paid for). The app pulls with the ACR token `hacker-search-pull` (scope map `hacker-search-pull`: read-only, this repository only), stored as an app secret | $0 extra |
+| Index | Azure Files share `index` on storage account `hackersearch18342` (Standard LRS), mounted at `/mnt/index` in the app and the job (`INDEX_DIR`). The image still bakes `data/faiss_index` as a fallback | ~$0.01–0.02/month |
+| Nightly update | Container Apps Job `hacker-search-update`, 1 vCPU / 2 GiB, cron `0 4,5 * * *` (UTC) running `python update_index.py --scheduled`; ~3 minutes a run | ~5% of the free grant |
+| Logs | none (no Log Analytics workspace, which would bill per GB); `az containerapp logs show -g hacker-search-rg -n hacker-search --type console` streams live output | $0 |
+
+Gotchas found while deploying:
+- `az containerapp env create` now defaults to **Express** mode. Express
+  rejected this image ("unsupported MIME type for compression": it only takes
+  OCI-format layers, and the classic `docker build` writes Docker-format ones)
+  and ran a placeholder instead; it also cannot pull with a managed identity.
+  The environment is created with `--environment-mode ConsumptionOnly`.
+- Do **not** point an uptime pinger at it: that keeps a replica running and
+  uses up the free grant.
+- ACR Tasks (`az acr build`) are blocked on this subscription, so build on your
+  machine (an arm64 Mac builds amd64 under emulation: slow, but it works).
+
+Ship a new version:
+
+```bash
+TAG=$(git rev-parse --short HEAD)
+docker build --platform linux/amd64 -t mcfgisacr.azurecr.io/hacker-search:$TAG .
+az acr login -n mcfgisacr && docker push mcfgisacr.azurecr.io/hacker-search:$TAG
+az containerapp update -g hacker-search-rg -n hacker-search --image mcfgisacr.azurecr.io/hacker-search:$TAG
+```
+
+Ship the same image to the nightly job too:
+
+```bash
+az containerapp job update -g hacker-search-rg -n hacker-search-update --image mcfgisacr.azurecr.io/hacker-search:$TAG
+```
+
+## Nightly update (update_index.py)
+
+Every night at **midnight Eastern** the job adds new stories to the live index:
+
+1. Asks Algolia for stories posted in the **last 24 hours** with **10+ points**
+   (`numericFilters=points>=10,created_at_i>{now-24h}`); about 90–120 a night.
+2. Refreshes points and comment counts for any of those already indexed.
+3. Fetches top comments for the new ones and embeds only those; existing
+   vectors are reused.
+4. **Capacity rule:** capacity is `MAX_STORIES` = 25,000, the most the app's
+   1 GiB holds safely (measured: ~535 MiB base + ~14 MiB per 1,000 stories).
+   Once the index reaches 80% of it (20,000 stories, i.e. 20% or less
+   remaining), the **oldest 20%** of stories by posting time are deleted. At
+   ~120 stories a night that first happens around March 2027. Raise
+   `MAX_STORIES` if the app gets more memory.
+5. Saves a new version folder on the share and switches `CURRENT` to it (see
+   `index_store.py`); the last 3 versions are kept. App replicas that start
+   afterwards load it, and since the app scales to zero that is usually the
+   next visit.
+
+Container Apps cron runs in UTC only, so the job fires at 04:00 and 05:00 UTC
+and `--scheduled` exits unless it is 00:xx in `America/New_York`: in winter
+the 05:00 run does the work, in summer the 04:00 one. The skipped trigger
+costs a few seconds.
+
+Run it by hand, or test it, on your machine:
+
+```bash
+python update_index.py            # run now (uses INDEX_DIR, default data/faiss_index)
+python update_index.py --dry-run  # everything except saving
+MAX_STORIES=12000 python update_index.py --dry-run   # see what pruning would delete
+```
+
+On Azure, follow a run's output with
+`az containerapp job logs show -g hacker-search-rg -n hacker-search-update --execution <name> --container update --follow`
+(executions: `az containerapp job execution list -g hacker-search-rg -n hacker-search-update -o table`).
+
+A full rebuild (`ingest.py` + `build_index.py`) still works locally; to make it
+live, upload `data/faiss_index/*` to a new `v...` folder on the share and
+write that folder's name into `CURRENT`.

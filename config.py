@@ -21,8 +21,9 @@ DATA_DIR.mkdir(exist_ok=True)
 
 # Raw corpus pulled from Hacker News, one JSON object per line.
 ITEMS_PATH = DATA_DIR / "hn_items.jsonl"
-# Persisted FAISS vector index directory.
-INDEX_DIR = DATA_DIR / "faiss_index"
+# Persisted FAISS vector index directory. On Azure this points at the shared
+# Azure Files mount that the nightly update job writes to (see index_store.py).
+INDEX_DIR = Path(os.getenv("INDEX_DIR", str(DATA_DIR / "faiss_index")))
 # SQLite database for user accounts.
 USERS_DB_PATH = DATA_DIR / "users.db"
 
@@ -40,6 +41,23 @@ INGEST_PAGE_SIZE = int(os.getenv("INGEST_PAGE_SIZE", "1000"))
 INGEST_MIN_POINTS = int(os.getenv("INGEST_MIN_POINTS", "10"))
 # Be polite to the free API: seconds to wait between page requests.
 INGEST_REQUEST_DELAY = float(os.getenv("INGEST_REQUEST_DELAY", "0.5"))
+
+# --- Nightly update (update_index.py) ----------------------------------------
+# Each run adds stories posted in the last UPDATE_WINDOW_HOURS that already have
+# INGEST_MIN_POINTS, and refreshes points/comment counts of ones already indexed.
+UPDATE_WINDOW_HOURS = int(os.getenv("UPDATE_WINDOW_HOURS", "24"))
+# The scheduler only speaks UTC, so the job is triggered at both UTC hours that
+# can be local midnight and does real work only when this local hour matches.
+UPDATE_TIMEZONE = os.getenv("UPDATE_TIMEZONE", "America/New_York")
+UPDATE_LOCAL_HOUR = int(os.getenv("UPDATE_LOCAL_HOUR", "0"))
+# Capacity: the most stories the app's memory can hold safely. Measured: each
+# 1,000 stories adds ~14 MiB on top of a ~535 MiB base, so ~25,000 fit in the
+# app's 1 GiB with headroom. Raise this if the app gets more memory.
+MAX_STORIES = int(os.getenv("MAX_STORIES", "25000"))
+# Once the index reaches this share of capacity (i.e. 20% or less remaining)...
+PRUNE_THRESHOLD = float(os.getenv("PRUNE_THRESHOLD", "0.8"))
+# ...delete this share of stories, oldest posts first.
+PRUNE_FRACTION = float(os.getenv("PRUNE_FRACTION", "0.2"))
 
 # --- Comment enrichment (Layer 1, optional) ----------------------------------
 # Enrich each story's embed text with its top-ranked HN comments so the model
