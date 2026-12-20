@@ -33,10 +33,19 @@
     .distance { border-bottom: 1px dotted var(--muted); cursor: help; }
     .notice { background: #fff8e1; border: 1px solid #ffe082; padding: 10px 14px;
               border-radius: 8px; font-size: 14px; }
+    .home-link {
+      position: absolute; top: 14px; right: 18px;
+      padding: 8px 14px; font-size: 14px; font-weight: 600;
+      color: #fff; background: var(--accent); text-decoration: none;
+      border-radius: 8px; box-shadow: 0 1px 3px rgba(0, 0, 0, .15);
+    }
+    .home-link:hover { background: #e65c00; }
+    .home-link:focus-visible { outline: 2px solid var(--fg); outline-offset: 2px; }
     .notice.error { background: #fdecea; border-color: #f5c2c0; color: #8a1c1c; font-weight: 600; }
   </style>
 </head>
 <body>
+  <a class="home-link" href="https://tomarbaugh.com">Back to TomArbaugh.com</a>
   {% block content %}{% endblock %}
 </body>
 </html>
